@@ -1,0 +1,6 @@
+{
+  "name": "AI Restaurator",
+  "description": "Vrati jasnoću i ukloni oštećenja sa starih, oštećenih i mutnih fotografija jednim klikom.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

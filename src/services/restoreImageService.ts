@@ -1,0 +1,130 @@
+import {
+  RestorationError,
+  type RestoreImageRequest,
+  type RestoreImageResult,
+} from '../types/restoration';
+
+const RESTORE_API_URL = '/api/restore';
+
+/**
+ * Poziva serversku rutu /api/restore koja koristi isključivo
+ * Gemini model `gemini-2.5-flash-image` preko process.env.GEMINI_API_KEY.
+ */
+export async function restoreImage(
+  request: RestoreImageRequest
+): Promise<RestoreImageResult> {
+  if (!request.imageDataUrl) {
+    throw new RestorationError(
+      'INVALID_FILE',
+      'Nema izabrane fotografije za obradu.'
+    );
+  }
+
+  const startedAt = performance.now();
+
+  request.onStageChange?.('Analiziram fotografiju...');
+
+  const stageTimer1 = window.setTimeout(() => {
+    request.onStageChange?.(
+      request.mode === 'restore_colorize'
+        ? 'Uklanjam oštećenja i vraćam prirodne boje...'
+        : request.mode === 'sharpen_only'
+          ? 'Izoštravam detalje i smanjujem šum...'
+          : 'Uklanjam oštećenja i poboljšavam oštrinu...'
+    );
+  }, 1600);
+
+  const stageTimer2 = window.setTimeout(() => {
+    request.onStageChange?.('Pripremam završni prikaz...');
+  }, 5500);
+
+  const base64Data = request.imageDataUrl.includes(',')
+    ? request.imageDataUrl.split(',')[1]
+    : request.imageDataUrl;
+
+  const controller = new AbortController();
+  const timeoutId = window.setTimeout(() => controller.abort(), 90_000);
+
+  try {
+    const response = await fetch(RESTORE_API_URL, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      signal: controller.signal,
+      body: JSON.stringify({
+        imageBase64: base64Data,
+        mimeType: request.mimeType,
+        mode: request.mode,
+        note: request.note?.trim() || undefined,
+      }),
+    });
+
+    const payload = (await response.json().catch(() => null)) as {
+      restoredImageBase64?: string;
+      mimeType?: string;
+      error?: string;
+      code?: string;
+    } | null;
+
+    if (!response.ok) {
+      if (response.status === 429) {
+        throw new RestorationError(
+          'QUOTA_EXCEEDED',
+          payload?.error ||
+            'API kvota za Gemini je trenutno iscrpljena. Pokušajte ponovo kasnije.'
+        );
+      }
+
+      if (response.status === 400) {
+        throw new RestorationError(
+          'INVALID_FILE',
+          payload?.error || 'Poslata fotografija nije u podržanom formatu.'
+        );
+      }
+
+      throw new RestorationError(
+        'PROCESSING_FAILED',
+        payload?.error ||
+          'AI obrada trenutno nije uspela. Pokušajte ponovo za nekoliko trenutaka.'
+      );
+    }
+
+    const outputMime = payload?.mimeType || 'image/png';
+    const restoredDataUrl = payload?.restoredImageBase64
+      ? `data:${outputMime};base64,${payload.restoredImageBase64}`
+      : '';
+
+    if (!restoredDataUrl) {
+      throw new RestorationError(
+        'PROCESSING_FAILED',
+        'Gemini model nije vratio obrađenu fotografiju. Pokušajte ponovo.'
+      );
+    }
+
+    return {
+      restoredDataUrl,
+      mimeType: outputMime,
+      engine: 'gemini-2.5-flash-image',
+      processingTimeMs: Math.round(performance.now() - startedAt),
+    };
+  } catch (err) {
+    if (err instanceof RestorationError) {
+      throw err;
+    }
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw new RestorationError(
+        'NETWORK_ERROR',
+        'Obrada je trajala predugo i veza je prekinuta. Pokušajte ponovo.'
+      );
+    }
+    throw new RestorationError(
+      'NETWORK_ERROR',
+      'Greška u mreži prilikom povezivanja sa serverom. Proverite internet konekciju.'
+    );
+  } finally {
+    window.clearTimeout(stageTimer1);
+    window.clearTimeout(stageTimer2);
+    window.clearTimeout(timeoutId);
+  }
+}
