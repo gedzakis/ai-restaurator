@@ -58,7 +58,8 @@ export interface RestoreImageRequest {
 export interface RestoreImageResult {
   restoredDataUrl: string;
   mimeType: string;
-  engine: 'gemini-2.5-flash-image';
+  engine: 'huggingface-inference';
+  model?: string;
   processingTimeMs: number;
 }
 

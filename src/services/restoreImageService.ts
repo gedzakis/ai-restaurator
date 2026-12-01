@@ -7,8 +7,8 @@ import {
 const RESTORE_API_URL = '/api/restore';
 
 /**
- * Poziva serversku rutu /api/restore koja koristi isključivo
- * Gemini model `gemini-2.5-flash-image` preko process.env.GEMINI_API_KEY.
+ * Poziva serversku rutu /api/restore koja koristi besplatni
+ * Hugging Face Inference API preko process.env.HUGGINGFACE_API_KEY.
  */
 export async function restoreImage(
   request: RestoreImageRequest
@@ -27,7 +27,7 @@ export async function restoreImage(
   const stageTimer1 = window.setTimeout(() => {
     request.onStageChange?.(
       request.mode === 'restore_colorize'
-        ? 'Uklanjam oštećenja i vraćam prirodne boje...'
+        ? 'Uklanjam oštećenja i poboljšavam tonove...'
         : request.mode === 'sharpen_only'
           ? 'Izoštravam detalje i smanjujem šum...'
           : 'Uklanjam oštećenja i poboljšavam oštrinu...'
@@ -35,8 +35,8 @@ export async function restoreImage(
   }, 1600);
 
   const stageTimer2 = window.setTimeout(() => {
-    request.onStageChange?.('Pripremam završni prikaz...');
-  }, 5500);
+    request.onStageChange?.('Obrada na AI modelu je u toku...');
+  }, 6000);
 
   const base64Data = request.imageDataUrl.includes(',')
     ? request.imageDataUrl.split(',')[1]
@@ -63,6 +63,7 @@ export async function restoreImage(
     const payload = (await response.json().catch(() => null)) as {
       restoredImageBase64?: string;
       mimeType?: string;
+      model?: string;
       error?: string;
       code?: string;
     } | null;
@@ -72,7 +73,7 @@ export async function restoreImage(
         throw new RestorationError(
           'QUOTA_EXCEEDED',
           payload?.error ||
-            'API kvota za Gemini je trenutno iscrpljena. Pokušajte ponovo kasnije.'
+            'Besplatna API kvota je trenutno iscrpljena. Pokušajte ponovo za nekoliko minuta.'
         );
       }
 
@@ -98,14 +99,15 @@ export async function restoreImage(
     if (!restoredDataUrl) {
       throw new RestorationError(
         'PROCESSING_FAILED',
-        'Gemini model nije vratio obrađenu fotografiju. Pokušajte ponovo.'
+        'AI servis nije vratio obrađenu fotografiju. Pokušajte ponovo.'
       );
     }
 
     return {
       restoredDataUrl,
       mimeType: outputMime,
-      engine: 'gemini-2.5-flash-image',
+      engine: 'huggingface-inference',
+      model: payload?.model,
       processingTimeMs: Math.round(performance.now() - startedAt),
     };
   } catch (err) {

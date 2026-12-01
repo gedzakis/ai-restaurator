@@ -1,6 +1,11 @@
-import { GoogleGenAI, type GenerateContentResponse } from '@google/genai';
-
-const GEMINI_MODEL = 'gemini-2.5-flash-image';
+const HF_ROUTER_BASE = 'https://router.huggingface.co/hf-inference/models';
+const DEFAULT_RESTORE_MODEL =
+  process.env.HUGGINGFACE_MODEL?.trim() ||
+  'caidas/swin2SR-realworld-sr-x4-64-bsrgan-psnr';
+const FALLBACK_MODELS = [
+  'caidas/swin2SR-classical-sr-x2-64',
+  'caidas/swin2SR-lightweight-x2-64',
+];
 
 type RestorationMode = 'restore_only' | 'restore_colorize' | 'sharpen_only';
 
@@ -16,18 +21,14 @@ const ALLOWED_MIME_TYPES = new Set([
   'image/webp',
 ]);
 
-function buildRestorationPrompt(mode: RestorationMode, note?: string): string {
-  const basePrompt =
-    mode === 'restore_only'
-      ? 'Restore this old photograph to clear archival studio quality. Carefully remove scratches, dust specks, paper creases, tears, stains, and blur while strictly preserving the original monochrome, black-and-white, sepia, or vintage tonal palette without adding new colors. Keep every person’s exact facial features, proportions, expression, clothing details, and identity completely faithful to the original photograph. Return only the restored photograph.'
-      : mode === 'restore_colorize'
-        ? 'Restore and naturally colorize this photograph. Remove all scratches, dust specks, creases, stains, and blur, sharpen fine facial and environmental details, and apply restrained, realistic, historically natural colors (natural skin tones, realistic hair, clothing, architecture, sky, and foliage). Strictly preserve every person’s exact facial features, expression, and identity without changing who they are. Return only the restored and colorized photograph.'
-        : 'Enhance sharpness, clarity, and fine detail on this slightly blurry or grainy photograph while gently reducing digital noise and compression artifacts. Strictly preserve the original colors, lighting, mood, and every person’s exact facial features and identity. Return only the enhanced photograph.';
+class HfHttpError extends Error {
+  public readonly status: number;
 
-  const trimmedNote = typeof note === 'string' ? note.trim().slice(0, 200) : '';
-  return trimmedNote
-    ? `${basePrompt} Additional user instruction: ${trimmedNote}`
-    : basePrompt;
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = 'HfHttpError';
+    this.status = status;
+  }
 }
 
 function jsonResponse(payload: unknown, status = 200): Response {
@@ -37,31 +38,122 @@ function jsonResponse(payload: unknown, status = 200): Response {
   });
 }
 
-function extractImagePart(response: GenerateContentResponse): {
-  data: string;
-  mimeType: string;
-} | null {
-  const parts = response.candidates?.[0]?.content?.parts ?? [];
-  for (const part of parts) {
-    if (part.inlineData?.data) {
+async function callHuggingFaceModel(
+  modelId: string,
+  apiKey: string,
+  imageBuffer: Buffer,
+  mimeType: string
+): Promise<{ base64: string; mimeType: string; model: string }> {
+  const endpoint = `${HF_ROUTER_BASE}/${modelId}`;
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const hfRes = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': mimeType,
+        'x-wait-for-model': 'true',
+      },
+      body: new Uint8Array(imageBuffer),
+    });
+
+    const contentType = (hfRes.headers.get('content-type') || '').toLowerCase();
+
+    if (hfRes.ok && contentType.startsWith('image/')) {
+      const arrayBuf = await hfRes.arrayBuffer();
       return {
-        data: part.inlineData.data,
-        mimeType: part.inlineData.mimeType || 'image/png',
+        base64: Buffer.from(arrayBuf).toString('base64'),
+        mimeType: contentType.split(';')[0].trim() || 'image/png',
+        model: modelId,
       };
     }
+
+    if (hfRes.ok && contentType.includes('application/json')) {
+      const jsonData = (await hfRes.json().catch(() => null)) as
+        | { image?: string; error?: string }
+        | Array<{ image?: string }>
+        | null;
+      const firstImage = Array.isArray(jsonData)
+        ? jsonData[0]?.image
+        : jsonData?.image;
+
+      if (typeof firstImage === 'string' && firstImage.length > 32) {
+        const clean = firstImage.replace(
+          /^data:image\/[a-zA-Z0-9+.-]+;base64,/,
+          ''
+        );
+        return {
+          base64: clean,
+          mimeType: 'image/png',
+          model: modelId,
+        };
+      }
+    }
+
+    const errorBody = (await hfRes.json().catch(() => null)) as {
+      error?: string;
+      estimated_time?: number;
+    } | null;
+    const errorMsg =
+      errorBody?.error || `Hugging Face API error (${hfRes.status})`;
+
+    if (hfRes.status === 503 && attempt === 0) {
+      const waitMs = Math.min(
+        12_000,
+        Math.max(2500, Math.round((errorBody?.estimated_time || 5) * 1000))
+      );
+      await new Promise((resolve) => setTimeout(resolve, waitMs));
+      continue;
+    }
+
+    throw new HfHttpError(hfRes.status, errorMsg);
   }
-  return null;
+
+  throw new HfHttpError(
+    503,
+    'Hugging Face model se trenutno učitava. Pokušajte ponovo za nekoliko sekundi.'
+  );
+}
+
+async function restoreWithHuggingFace(
+  apiKey: string,
+  imageBase64: string,
+  mimeType: string
+): Promise<{ base64: string; mimeType: string; model: string }> {
+  const imageBuffer = Buffer.from(imageBase64, 'base64');
+  const candidateModels = process.env.HUGGINGFACE_MODEL?.trim()
+    ? [DEFAULT_RESTORE_MODEL]
+    : [DEFAULT_RESTORE_MODEL, ...FALLBACK_MODELS];
+
+  let lastError: unknown;
+
+  for (const modelId of candidateModels) {
+    try {
+      return await callHuggingFaceModel(modelId, apiKey, imageBuffer, mimeType);
+    } catch (err) {
+      lastError = err;
+      const isModelUnavailable =
+        err instanceof HfHttpError &&
+        (err.status === 404 || err.status === 410 || err.status === 422);
+
+      if (!isModelUnavailable) {
+        throw err;
+      }
+    }
+  }
+
+  throw lastError;
 }
 
 export async function POST(request: Request): Promise<Response> {
   try {
-    const apiKey = process.env.GEMINI_API_KEY?.trim();
+    const apiKey = process.env.HUGGINGFACE_API_KEY?.trim();
     if (!apiKey) {
       return jsonResponse(
         {
           code: 'CONFIG_ERROR',
           error:
-            'Server nema podešen GEMINI_API_KEY. Dodajte ključ u Environment Variables podešavanjima.',
+            'Server nema podešen HUGGINGFACE_API_KEY. Dodajte vaš Hugging Face token u Vercel Environment Variables podešavanjima.',
         },
         500
       );
@@ -71,7 +163,6 @@ export async function POST(request: Request): Promise<Response> {
       imageBase64?: unknown;
       mimeType?: unknown;
       mode?: unknown;
-      note?: unknown;
     } | null;
 
     if (!body) {
@@ -83,14 +174,16 @@ export async function POST(request: Request): Promise<Response> {
 
     const imageBase64 =
       typeof body.imageBase64 === 'string'
-        ? body.imageBase64.replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, '')
+        ? body.imageBase64.replace(
+            /^data:image\/[a-zA-Z0-9+.-]+;base64,/,
+            ''
+          )
         : '';
     const mimeType =
       typeof body.mimeType === 'string'
         ? body.mimeType.toLowerCase()
         : 'image/jpeg';
     const mode = body.mode as RestorationMode;
-    const note = typeof body.note === 'string' ? body.note : undefined;
 
     if (!imageBase64 || imageBase64.length < 32) {
       return jsonResponse(
@@ -122,92 +215,59 @@ export async function POST(request: Request): Promise<Response> {
       );
     }
 
-    const ai = new GoogleGenAI({
+    const restored = await restoreWithHuggingFace(
       apiKey,
-      httpOptions: {
-        headers: {
-          'User-Agent': 'aistudio-build',
-        },
-      },
-    });
-
-    const prompt = buildRestorationPrompt(mode, note);
-    const response = await ai.models.generateContent({
-      model: GEMINI_MODEL,
-      contents: {
-        parts: [
-          {
-            inlineData: {
-              data: imageBase64,
-              mimeType,
-            },
-          },
-          {
-            text: prompt,
-          },
-        ],
-      },
-    });
-
-    const restoredImage = extractImagePart(response);
-    if (!restoredImage) {
-      const blockReason = response.candidates?.[0]?.finishReason;
-      return jsonResponse(
-        {
-          code: 'PROCESSING_FAILED',
-          error:
-            blockReason === 'SAFETY'
-              ? 'AI model nije mogao da obradi ovu fotografiju zbog bezbednosnih pravila. Pokušajte sa drugom slikom.'
-              : 'Gemini model nije vratio obrađenu sliku. Pokušajte ponovo.',
-        },
-        422
-      );
-    }
+      imageBase64,
+      mimeType
+    );
 
     return jsonResponse({
-      restoredImageBase64: restoredImage.data,
-      mimeType: restoredImage.mimeType,
-      model: GEMINI_MODEL,
+      restoredImageBase64: restored.base64,
+      mimeType: restored.mimeType,
+      model: restored.model,
     });
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
+    if (error instanceof HfHttpError) {
+      if (error.status === 401 || error.status === 403) {
+        return jsonResponse(
+          {
+            code: 'AUTH_ERROR',
+            error:
+              'HUGGINGFACE_API_KEY nije važeći ili nema dozvolu za Inference API.',
+          },
+          403
+        );
+      }
 
-    if (
-      message.includes('429') ||
-      message.includes('RESOURCE_EXHAUSTED') ||
-      message.includes('quota')
-    ) {
-      return jsonResponse(
-        {
-          code: 'QUOTA_EXCEEDED',
-          error:
-            'API kvota za Gemini je trenutno iscrpljena. Pokušajte ponovo za nekoliko trenutaka.',
-        },
-        429
-      );
+      if (error.status === 429) {
+        return jsonResponse(
+          {
+            code: 'QUOTA_EXCEEDED',
+            error:
+              'Besplatna Hugging Face API kvota je trenutno iscrpljena. Pokušajte ponovo za nekoliko minuta.',
+          },
+          429
+        );
+      }
+
+      if (error.status === 503) {
+        return jsonResponse(
+          {
+            code: 'MODEL_LOADING',
+            error:
+              'Hugging Face model se trenutno učitava na serveru. Pokušajte ponovo za 15–20 sekundi.',
+          },
+          503
+        );
+      }
     }
 
-    if (
-      message.includes('403') ||
-      message.includes('401') ||
-      message.includes('API_KEY_INVALID') ||
-      message.includes('PERMISSION_DENIED')
-    ) {
-      return jsonResponse(
-        {
-          code: 'AUTH_ERROR',
-          error:
-            'GEMINI_API_KEY nije važeći ili nema dozvolu za model gemini-2.5-flash-image.',
-        },
-        403
-      );
-    }
-
+    console.error('[api/restore] Hugging Face API error:', error);
     return jsonResponse(
       {
         code: 'PROCESSING_FAILED',
         error:
-          'Obrada preko Gemini API-ja trenutno nije uspela. Pokušajte ponovo za par trenutaka.',
+          'Obrada preko Hugging Face API-ja trenutno nije uspela. Pokušajte ponovo za par trenutaka.',
       },
       502
     );
