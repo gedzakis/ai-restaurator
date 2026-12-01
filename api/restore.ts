@@ -90,17 +90,22 @@ async function callHuggingFaceModel(
       }
     }
 
-    const errorBody = (await hfRes.json().catch(() => null)) as {
-      error?: string;
-      estimated_time?: number;
-    } | null;
+    const rawErrorText = await hfRes.text().catch(() => '');
+    let parsedError: { error?: string; estimated_time?: number } | null = null;
+    try {
+      parsedError = rawErrorText ? JSON.parse(rawErrorText) : null;
+    } catch {
+      parsedError = null;
+    }
     const errorMsg =
-      errorBody?.error || `Hugging Face API error (${hfRes.status})`;
+      parsedError?.error ||
+      rawErrorText.trim() ||
+      `Hugging Face API greška (HTTP ${hfRes.status})`;
 
     if (hfRes.status === 503 && attempt === 0) {
       const waitMs = Math.min(
         12_000,
-        Math.max(2500, Math.round((errorBody?.estimated_time || 5) * 1000))
+        Math.max(2500, Math.round((parsedError?.estimated_time || 5) * 1000))
       );
       await new Promise((resolve) => setTimeout(resolve, waitMs));
       continue;
@@ -232,8 +237,7 @@ export async function POST(request: Request): Promise<Response> {
         return jsonResponse(
           {
             code: 'AUTH_ERROR',
-            error:
-              'HUGGINGFACE_API_KEY nije važeći ili nema dozvolu za Inference API.',
+            error: `HUGGINGFACE_API_KEY greška (${error.status}): ${error.message}`,
           },
           403
         );
@@ -243,31 +247,28 @@ export async function POST(request: Request): Promise<Response> {
         return jsonResponse(
           {
             code: 'QUOTA_EXCEEDED',
-            error:
-              'Besplatna Hugging Face API kvota je trenutno iscrpljena. Pokušajte ponovo za nekoliko minuta.',
+            error: `Hugging Face kvota je iscrpljena (429): ${error.message}`,
           },
           429
         );
       }
 
-      if (error.status === 503) {
-        return jsonResponse(
-          {
-            code: 'MODEL_LOADING',
-            error:
-              'Hugging Face model se trenutno učitava na serveru. Pokušajte ponovo za 15–20 sekundi.',
-          },
-          503
-        );
-      }
+      return jsonResponse(
+        {
+          code: 'PROCESSING_FAILED',
+          error: `Hugging Face API greška (${error.status}): ${error.message}`,
+        },
+        error.status >= 400 && error.status < 600 ? error.status : 502
+      );
     }
 
+    const rawMsg =
+      error instanceof Error ? error.message : 'Nepoznata greška servera.';
     console.error('[api/restore] Hugging Face API error:', error);
     return jsonResponse(
       {
         code: 'PROCESSING_FAILED',
-        error:
-          'Obrada preko Hugging Face API-ja trenutno nije uspela. Pokušajte ponovo za par trenutaka.',
+        error: `Greška pri obradi slike: ${rawMsg}`,
       },
       502
     );

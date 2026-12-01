@@ -60,35 +60,38 @@ export async function restoreImage(
       }),
     });
 
-    const payload = (await response.json().catch(() => null)) as {
+    const rawText = await response.text();
+    let payload: {
       restoredImageBase64?: string;
       mimeType?: string;
       model?: string;
       error?: string;
       code?: string;
-    } | null;
+    } | null = null;
+
+    if (rawText) {
+      try {
+        payload = JSON.parse(rawText);
+      } catch {
+        payload = null;
+      }
+    }
 
     if (!response.ok) {
+      const serverMessage =
+        payload?.error ||
+        rawText.trim() ||
+        `Server je vratio grešku (HTTP ${response.status}).`;
+
       if (response.status === 429) {
-        throw new RestorationError(
-          'QUOTA_EXCEEDED',
-          payload?.error ||
-            'Besplatna API kvota je trenutno iscrpljena. Pokušajte ponovo za nekoliko minuta.'
-        );
+        throw new RestorationError('QUOTA_EXCEEDED', serverMessage);
       }
 
       if (response.status === 400) {
-        throw new RestorationError(
-          'INVALID_FILE',
-          payload?.error || 'Poslata fotografija nije u podržanom formatu.'
-        );
+        throw new RestorationError('INVALID_FILE', serverMessage);
       }
 
-      throw new RestorationError(
-        'PROCESSING_FAILED',
-        payload?.error ||
-          'AI obrada trenutno nije uspela. Pokušajte ponovo za nekoliko trenutaka.'
-      );
+      throw new RestorationError('PROCESSING_FAILED', serverMessage);
     }
 
     const outputMime = payload?.mimeType || 'image/png';
@@ -99,7 +102,8 @@ export async function restoreImage(
     if (!restoredDataUrl) {
       throw new RestorationError(
         'PROCESSING_FAILED',
-        'AI servis nije vratio obrađenu fotografiju. Pokušajte ponovo.'
+        payload?.error ||
+          'AI servis nije vratio obrađenu fotografiju. Pokušajte ponovo.'
       );
     }
 
@@ -120,9 +124,10 @@ export async function restoreImage(
         'Obrada je trajala predugo i veza je prekinuta. Pokušajte ponovo.'
       );
     }
+    const detail = err instanceof Error ? err.message : String(err);
     throw new RestorationError(
       'NETWORK_ERROR',
-      'Greška u mreži prilikom povezivanja sa serverom. Proverite internet konekciju.'
+      `Greška prilikom povezivanja sa serverom: ${detail}`
     );
   } finally {
     window.clearTimeout(stageTimer1);
